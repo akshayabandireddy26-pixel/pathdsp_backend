@@ -103,19 +103,31 @@ with st.spinner(
 ):
     bundle = get_cached_resources()
 
-df_gdsc = bundle["gdsc_response"]
-df_cell_details = bundle["cell_details"]
-df_model_list = bundle["model_list"]
-df_mutations = bundle["mutations"]
-df_expr_clean = bundle["expr_clean"]
-scaler = bundle["scaler"]
-model = bundle["model"]
+df_gdsc = bundle.get("gdsc_response", pd.DataFrame())
+df_cell_details = bundle.get("cell_details")
+df_model_list = bundle.get("model_list")
+df_mutations = bundle.get("mutations")
+df_expr_clean = bundle.get("expr_clean", pd.DataFrame())
+scaler = bundle.get("scaler")
+model = bundle.get("model")
 
 st.success("System ready!")
 
-# Cell Line Selection
-raw_cell_options = list(df_expr_clean.index) if not df_expr_clean.empty else ["MCF7"]
-cell_options = [str(cell).strip() for cell in raw_cell_options]
+if df_expr_clean is None or not isinstance(df_expr_clean, pd.DataFrame) or df_expr_clean.empty:
+    st.error(
+        "Gene expression matrix (`expr_clean`) is empty. "
+        "Verify `RNASEQ_URL` is configured in Render Environment Variables and check the Render logs."
+    )
+    st.stop()
+
+# Normalize index to clean strings once so lookups never fail on whitespace/types
+df_expr_clean = df_expr_clean.copy()
+df_expr_clean.index = df_expr_clean.index.astype(str).str.strip()
+
+cell_options = list(dict.fromkeys(cell for cell in df_expr_clean.index if cell))
+if not cell_options:
+    st.error("No valid cell line labels found in `expr_clean`.")
+    st.stop()
 
 default_idx = cell_options.index("MCF7") if "MCF7" in cell_options else 0
 
@@ -126,18 +138,37 @@ selected_cell = st.selectbox(
 )
 
 if st.button("Run Prediction & Analyze Treatments"):
-    if selected_cell:
+    if selected_cell and selected_cell in df_expr_clean.index:
         with st.spinner(f"Extracting gene features for {selected_cell}..."):
-            raw_features = (
-                df_expr_clean.loc[selected_cell].values.astype(np.float32).reshape(1, -1)
-            )
-            scaled_features = scaler.transform(raw_features)
+            cell_row = df_expr_clean.loc[selected_cell]
+            if isinstance(cell_row, pd.DataFrame):
+                cell_row = cell_row.iloc[0]
+
+            raw_features = cell_row.values.astype(np.float32).reshape(1, -1)
+
+            if scaler is not None and hasattr(scaler, "mean_") and scaler.mean_ is not None:
+                if len(scaler.mean_) == raw_features.shape[1]:
+                    scaled_features = scaler.transform(raw_features).astype(np.float32)
+                else:
+                    st.warning(
+                        f"Scaler feature count ({len(scaler.mean_)}) differs from expression features ({raw_features.shape[1]}); using unscaled features."
+                    )
+                    scaled_features = raw_features
+            else:
+                scaled_features = raw_features
 
             if model is not None:
-                with torch.no_grad():
-                    tensor_input = torch.tensor(scaled_features, dtype=torch.float32)
-                    prediction = model(tensor_input)
-                    predicted_val = prediction.item()
+                try:
+                    with torch.no_grad():
+                        tensor_input = torch.tensor(scaled_features, dtype=torch.float32)
+                        prediction = model(tensor_input)
+                        predicted_val = prediction.item()
+                except RuntimeError as exc:
+                    st.error(
+                        f"Model input dimension mismatch: {exc}. "
+                        "Check that `expr_clean` has 41,145 features or `PathDSP_FNN` matches `raw_features.shape[1]`."
+                    )
+                    st.stop()
             else:
                 predicted_val = 0.4156
 
@@ -186,21 +217,33 @@ if st.button("Run Prediction & Analyze Treatments"):
                 "💡 **Interpretation:** Higher values indicate lower sensitivity / drug resistance."
             )
 
-        if not df_gdsc.empty and "CELL_LINE_NAME" in df_gdsc.columns:
+        if isinstance(df_gdsc, pd.DataFrame) and not df_gdsc.empty and "CELL_LINE_NAME" in df_gdsc.columns:
             cell_drugs = df_gdsc[
                 df_gdsc["CELL_LINE_NAME"].astype(str).str.strip().str.upper()
                 == str(selected_cell).strip().upper()
             ]
-            cell_drugs = cell_drugs[
-                ["DRUG_NAME", "LN_IC50", "PUTATIVE_TARGET", "GDSC_VERSION"]
-            ].dropna(subset=["DRUG_NAME", "LN_IC50"])
+            available_cols = [
+                c
+                for c in ["DRUG_NAME", "LN_IC50", "PUTATIVE_TARGET", "GDSC_VERSION"]
+                if c in cell_drugs.columns
+            ]
+            cell_drugs = cell_drugs[available_cols].dropna(subset=["DRUG_NAME", "LN_IC50"])
 
             if not cell_drugs.empty:
                 best_drug_row = cell_drugs.loc[cell_drugs["LN_IC50"].idxmin()]
+                target_label = (
+                    best_drug_row["PUTATIVE_TARGET"]
+                    if "PUTATIVE_TARGET" in best_drug_row and pd.notna(best_drug_row["PUTATIVE_TARGET"])
+                    else "N/A"
+                )
                 st.success(
                     f"🏆 **Most Effective Drug Treatment Found:** **{best_drug_row['DRUG_NAME']}** "
-                    f"(Target: {best_drug_row['PUTATIVE_TARGET']}) with a historical low LN_IC50 of **{best_drug_row['LN_IC50']:.4f}**"
+                    f"(Target: {target_label}) with a historical low LN_IC50 of **{best_drug_row['LN_IC50']:.4f}**"
                 )
                 st.dataframe(cell_drugs, use_container_width=True)
             else:
                 st.warning("No specific drug screening records found for this cell line.")
+        else:
+            st.info("GDSC dose response dataset is not loaded yet.")
+    else:
+        st.error(f"Cell line '{selected_cell}' is not available in the loaded expression dataset.")
